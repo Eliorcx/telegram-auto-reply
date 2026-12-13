@@ -1,76 +1,53 @@
 
 import os
 import re
-import sqlite3
 import asyncio
-
-from telethon import TelegramClient, events, utils
-from telethon.sessions import StringSession
+import sqlite3
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
     ContextTypes, filters
 )
+from telethon import TelegramClient, events, utils
+from telethon.sessions import StringSession
 
-# ========== CONFIGURATION ==========
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 SESSION_STRING = os.environ["SESSION_STRING"]
 OWNER_ID = int(os.environ["OWNER_ID"])
 
-# ========== DATABASE ==========
 db = sqlite3.connect("autoreply.db", check_same_thread=False)
-db.execute("""
-CREATE TABLE IF NOT EXISTS chats(
-    chat_id INTEGER PRIMARY KEY,
-    title TEXT
-)
-""")
-db.execute("""
-CREATE TABLE IF NOT EXISTS rules(
+db.execute("CREATE TABLE IF NOT EXISTS chats(id INTEGER PRIMARY KEY, title TEXT)")
+db.execute("""CREATE TABLE IF NOT EXISTS rules(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id INTEGER,
-    keyword TEXT,
-    reply TEXT
-)
-""")
+    chat_id INTEGER, keyword TEXT, reply TEXT
+)""")
 db.commit()
 
-# ========== TELEGRAM CLIENT ==========
-client = TelegramClient(
-    StringSession(SESSION_STRING),
-    API_ID,
-    API_HASH
-)
+client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 
-# ========== BOT STATE ==========
 states = {}
 away_mode = False
-sent_replies = set()
-menu = ReplyKeyboardMarkup(
-    [
-        ["Connect Chat", "Create Rule"],
-        ["Connected Chats", "Manage Rules"],
-        ["Available", "Away"]
-    ],
-    resize_keyboard=True
-)
+processed = set()
+
+menu = ReplyKeyboardMarkup([
+    ["Connect Chat", "Create Rule"],
+    ["Connected Chats", "Manage Rules"],
+    ["Away", "Available"]
+], resize_keyboard=True)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != OWNER_ID:
         return
-
     await update.message.reply_text(
-        "🤖 AUTO REPLY MANAGER\n\n"
-        "Connect chats and create your automatic replies.\n"
-        "Use Away to enable your DM auto-reply.",
+        "AUTO REPLY MANAGER\nChoose an option:",
         reply_markup=menu
     )
 
 
-async def handle_control(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def control(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global away_mode
 
     if update.effective_user.id != OWNER_ID:
@@ -81,121 +58,85 @@ async def handle_control(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if text == "Connect Chat":
         states[OWNER_ID] = "connect"
-        await update.message.reply_text("Send your group or channel link.")
+        await update.message.reply_text("Send the group or channel link.")
         return
 
     if text == "Create Rule":
-        chats = db.execute(
-            "SELECT chat_id, title FROM chats"
-        ).fetchall()
-
-        if not chats:
+        rows = db.execute("SELECT id,title FROM chats").fetchall()
+        if not rows:
             await update.message.reply_text("Connect a chat first.")
             return
-
-        states[OWNER_ID] = ("choose", chats)
-        result = "Choose a chat by sending its number:\n\n"
-
-        for i, chat in enumerate(chats, 1):
-            result += f"{i}. {chat[1]}\n"
-
-        await update.message.reply_text(result)
+        states[OWNER_ID] = ("choose", rows)
+        await update.message.reply_text(
+            "\n".join(f"{i+1}. {r[1]}" for i, r in enumerate(rows))
+        )
         return
 
     if text == "Connected Chats":
-        chats = db.execute(
-            "SELECT title FROM chats"
-        ).fetchall()
-
-        result = "\n".join("• " + c[0] for c in chats)
-        await update.message.reply_text(result or "No connected chats.")
+        rows = db.execute("SELECT title FROM chats").fetchall()
+        await update.message.reply_text(
+            "\n".join("• " + r[0] for r in rows) or "No chats connected."
+        )
         return
 
     if text == "Manage Rules":
-        rules = db.execute(
-            "SELECT id, keyword, reply FROM rules"
+        rows = db.execute(
+            "SELECT id,keyword,reply FROM rules"
         ).fetchall()
-
-        if not rules:
-            await update.message.reply_text("No rules created.")
-            return
-
-        result = "YOUR RULES:\n\n"
-        for rule in rules:
-            result += (
-                f"ID: {rule[0]}\n"
-                f"Keyword: {rule[1]}\n"
-                f"Reply: {rule[2]}\n\n"
-            )
-
-        result += "Delete a rule using /delete ID"
-        await update.message.reply_text(result)
+        result = "\n\n".join(
+            f"ID: {r[0]}\nDetect: {r[1]}\nReply: {r[2]}"
+            for r in rows
+        )
+        await update.message.reply_text(result or "No rules saved.")
         return
 
     if text == "Away":
         away_mode = True
-        await update.message.reply_text(
-            "🌙 Away mode enabled. DM auto-replies are ON."
-        )
+        await update.message.reply_text("Away mode ON. DM replies enabled.")
         return
 
     if text == "Available":
         away_mode = False
-        await update.message.reply_text(
-            "🟢 Available mode enabled. DM auto-replies are OFF."
-        )
+        await update.message.reply_text("Available mode ON. DM replies disabled.")
+        return
+
+    if text.startswith("/delete"):
         return
 
     if state == "connect":
         try:
             link = text.strip()
-
             if link.startswith("@"):
                 entity = await client.get_entity(link)
             else:
                 clean = re.sub(r"^https?://(www\.)?", "", link)
                 if not clean.startswith("t.me/"):
                     raise ValueError("Invalid Telegram link")
-
                 path = clean[5:].strip("/")
                 if path.startswith("+") or path.startswith("joinchat/"):
-                    raise ValueError(
-                        "Join this private chat manually first, "
-                        "then send its public username or supported link."
-                    )
-
+                    raise ValueError("Join private chats manually first.")
                 username = path.split("/")[0].split("?")[0]
                 entity = await client.get_entity("@" + username)
 
             chat_id = utils.get_peer_id(entity)
-            title = getattr(entity, "title", None) or getattr(
-                entity, "username", None
-            ) or str(chat_id)
-
-            db.execute(
-                "INSERT OR REPLACE INTO chats VALUES(?,?)",
-                (chat_id, title)
-            )
+            title = getattr(entity, "title", None) or str(chat_id)
+            db.execute("INSERT OR REPLACE INTO chats VALUES(?,?)",
+                       (chat_id, title))
             db.commit()
-
             states[OWNER_ID] = ("keyword", chat_id)
-
             await update.message.reply_text(
-                f"✅ Connected successfully!\n\n"
-                f"Chat: {title}\n\n"
+                f"Connected successfully!\n{title}\n\n"
                 "Kindly enter the message you want to detect."
             )
-
-        except Exception as error:
+        except Exception:
             await update.message.reply_text(
-                f"Could not connect: {error}"
+                "Could not connect. Check the link and your account access."
             )
         return
 
     if isinstance(state, tuple) and state[0] == "choose":
         try:
-            index = int(text) - 1
-            chat_id = state[1][index][0]
+            chat_id = state[1][int(text)-1][0]
             states[OWNER_ID] = ("keyword", chat_id)
             await update.message.reply_text(
                 "Kindly enter the message you want to detect."
@@ -206,123 +147,89 @@ async def handle_control(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if isinstance(state, tuple) and state[0] == "keyword":
         states[OWNER_ID] = ("reply", state[1], text)
-        await update.message.reply_text(
-            "✅ Message saved.\n\n"
-            "Kindly enter the reply you want to send."
-        )
+        await update.message.reply_text("Kindly enter the reply.")
         return
 
     if isinstance(state, tuple) and state[0] == "reply":
-        chat_id = state[1]
-        keyword = state[2]
-
         db.execute(
-            "INSERT INTO rules(chat_id, keyword, reply) VALUES(?,?,?)",
-            (chat_id, keyword, text)
+            "INSERT INTO rules(chat_id,keyword,reply) VALUES(?,?,?)",
+            (state[1], state[2], text)
         )
         db.commit()
-
         states.pop(OWNER_ID, None)
-
-        await update.message.reply_text(
-            "🎉 AUTO-REPLY RULE SAVED!\n\n"
-            f"Detect: {keyword}\n"
-            f"Reply: {text}"
-        )
+        await update.message.reply_text("Auto-reply rule saved successfully!")
         return
 
 
-async def delete_rule(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != OWNER_ID:
-        return
-
-    if not context.args:
-        await update.message.reply_text("Use /delete RULE_ID")
-        return
-
-    try:
-        rule_id = int(context.args[0])
-        db.execute("DELETE FROM rules WHERE id=?", (rule_id,))
-        db.commit()
-        await update.message.reply_text("Rule deleted.")
-    except ValueError:
-        await update.message.reply_text("Invalid rule ID.")
-
-
-# ========== PERSONAL ACCOUNT LISTENER ==========
 @client.on(events.NewMessage)
-async def message_listener(event):
+async def listener(event):
     global away_mode
-
-    if not event.is_private and event.chat_id is None:
-        return
 
     text = event.raw_text or ""
     if not text:
         return
 
-    # Personal DM auto-reply: only while Away
+    # DM auto-reply only while Away.
     if event.is_private:
-        if event.out or not away_mode:
-            return
-
-        try:
-            await client.send_message(
-                event.chat_id,
-                "I'm currently away. I'll get back to you later."
-            )
-        except Exception as error:
-            print("DM reply error:", error)
+        if not event.out and away_mode:
+            try:
+                await client.send_message(
+                    event.chat_id,
+                    "I'm currently away. I'll get back to you later."
+                )
+            except Exception as e:
+                print("DM error:", e)
         return
 
-    # Group keyword rules: incoming and outgoing messages
-    rules = db.execute(
-        "SELECT id, keyword, reply FROM rules WHERE chat_id=?",
+    # Group rules match messages from all senders, including your own.
+    rows = db.execute(
+        "SELECT id,keyword,reply FROM rules WHERE chat_id=?",
         (event.chat_id,)
     ).fetchall()
 
-    for rule_id, keyword, reply in rules:
+    for rule_id, keyword, reply in rows:
         if keyword.casefold() not in text.casefold():
             continue
 
-        # Prevent the automatic reply from triggering itself
+        key = (event.chat_id, event.id, rule_id)
+        if key in processed:
+            continue
+
+        # Avoid replying to the automatic reply itself.
         if event.out and text.strip() == reply.strip():
             continue
 
-        key = (event.chat_id, event.id, rule_id)
-        if key in sent_replies:
-            continue
-
-        sent_replies.add(key)
-
+        processed.add(key)
         try:
             await client.send_message(
-                event.chat_id,
-                reply,
-                reply_to=event.id
+                event.chat_id, reply, reply_to=event.id
             )
-        except Exception as error:
-            print("Group reply error:", error)
+        except Exception as e:
+            print("Group reply error:", e)
 
 
-# ========== START APPLICATION ==========
 async def main():
-    await client.start()
+    await client.connect()
+    if not await client.is_user_authorized():
+        raise RuntimeError("Telegram session is not authorized.")
 
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("delete", delete_rule))
-    app.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_control)
-    )
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, control))
 
     await app.initialize()
     await app.start()
     await app.updater.start_polling()
 
-    print("Auto Reply Manager is running.")
+    print("Auto Reply bot is running.")
 
-    await client.run_until_disconnected()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await app.updater.stop()
+        await app.stop()
+        await app.shutdown()
+        await client.disconnect()
 
 
 if __name__ == "__main__":
